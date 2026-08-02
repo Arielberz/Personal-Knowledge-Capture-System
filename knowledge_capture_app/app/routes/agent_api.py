@@ -4,23 +4,23 @@ from shutil import copyfileobj
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel
-from sqlalchemy import select
-from sqlalchemy.orm import Session
 
 try:
     from app.database import get_db
+    from app.mongo_store import MongoRepository
     from app.models import AgentDecision, AgentRun, Capture
     from app.services.ai_service import processIncomingContent
-    from app.services.ai_service import analyze_image_for_capture
-    from app.services.agent_service import run_scan
-    from app.services.topic_router import route_topic
+    from app.services.ai_service import analyze_image_for_capture, normalize_tags_input
+    from app.services.agent_service import reclassify_existing_captures, run_scan
+    from app.services.topic_router import route_or_create_topic
 except ModuleNotFoundError:
     from database import get_db
+    from mongo_store import MongoRepository
     from models import AgentDecision, AgentRun, Capture
     from services.ai_service import processIncomingContent
-    from services.ai_service import analyze_image_for_capture
-    from services.agent_service import run_scan
-    from services.topic_router import route_topic
+    from services.ai_service import analyze_image_for_capture, normalize_tags_input
+    from services.agent_service import reclassify_existing_captures, run_scan
+    from services.topic_router import route_or_create_topic
 
 router = APIRouter(prefix="/api/agent", tags=["agent"])
 knowledge_router = APIRouter(prefix="/api", tags=["knowledge"])
@@ -43,10 +43,12 @@ class UploadKnowledgeResponse(BaseModel):
     summary: str
     main_topic_id: int | None
     image_url: str
+    category: str | None = None
+    tags: list[str] = []
 
 
 @router.post("/scan")
-def scan_agent(db: Session = Depends(get_db)) -> dict:
+def scan_agent(db: MongoRepository = Depends(get_db)) -> dict:
     summary = run_scan(db)
     return {
         "run_id": summary.run_id,
@@ -56,9 +58,21 @@ def scan_agent(db: Session = Depends(get_db)) -> dict:
     }
 
 
+@router.post("/reclassify")
+def reclassify_agent(source_type: str = "image", db: MongoRepository = Depends(get_db)) -> dict:
+    summary = reclassify_existing_captures(db, source_type=source_type)
+    return {
+        "source_type": source_type,
+        "captures_seen": summary.captures_seen,
+        "captures_updated": summary.captures_updated,
+        "captures_skipped": summary.captures_skipped,
+        "captures_failed": summary.captures_failed,
+    }
+
+
 @router.get("/runs")
-def get_runs(db: Session = Depends(get_db)) -> list[dict]:
-    runs = db.scalars(select(AgentRun).order_by(AgentRun.started_at.desc()).limit(20)).all()
+def get_runs(db: MongoRepository = Depends(get_db)) -> list[dict]:
+    runs = db.list_agent_runs(limit=20)
     return [
         {
             "id": run.id,
@@ -74,8 +88,8 @@ def get_runs(db: Session = Depends(get_db)) -> list[dict]:
 
 
 @router.get("/decisions")
-def get_decisions(db: Session = Depends(get_db)) -> list[dict]:
-    decisions = db.scalars(select(AgentDecision).order_by(AgentDecision.created_at.desc()).limit(100)).all()
+def get_decisions(db: MongoRepository = Depends(get_db)) -> list[dict]:
+    decisions = db.list_agent_decisions(limit=100)
     return [
         {
             "id": d.id,
@@ -109,10 +123,12 @@ def process_knowledge(payload: KnowledgeRequest) -> KnowledgeResponse:
 def upload_knowledge_image(
     title: str = Form(...),
     summary: str = Form(default=""),
+    tags: str = Form(default=""),
+    category: str = Form(default=""),
     topic_id: int | None = Form(default=None),
     knowledge_score: int = Form(default=6),
     image: UploadFile = File(...),
-    db: Session = Depends(get_db),
+    db: MongoRepository = Depends(get_db),
 ) -> UploadKnowledgeResponse:
     suffix = Path(image.filename or "").suffix
     unique_name = f"{int(datetime.utcnow().timestamp() * 1000)}{suffix}"
@@ -125,6 +141,9 @@ def upload_knowledge_image(
         copyfileobj(image.file, f)
 
     generated_analysis = analyze_image_for_capture(destination)
+    normalized_tags = normalize_tags_input(tags)
+    category_override = category.strip()
+    effective_category = category_override or str(generated_analysis.get("category", "")).strip()
 
     final_topic_id = topic_id
     if final_topic_id is None:
@@ -133,12 +152,23 @@ def upload_knowledge_image(
             summary,
             image.filename or unique_name,
             str(generated_analysis.get("summary", "")),
-            str(generated_analysis.get("category", "")),
+            effective_category,
+            str(generated_analysis.get("detected_text", "")),
         ]
-        maybe_tags = generated_analysis.get("tags")
-        if isinstance(maybe_tags, list):
-            topic_blob_parts.append(" ".join(str(tag) for tag in maybe_tags))
-        auto_topic = route_topic(db, "image", " ".join(part for part in topic_blob_parts if part))
+        topic_tags = normalized_tags
+        if not topic_tags:
+            maybe_tags = generated_analysis.get("tags")
+            if isinstance(maybe_tags, list):
+                topic_tags = [str(tag) for tag in maybe_tags if str(tag).strip()]
+        if topic_tags:
+            topic_blob_parts.append(" ".join(topic_tags))
+        auto_topic = route_or_create_topic(
+            db,
+            "image",
+            " ".join(part for part in topic_blob_parts if part),
+            category=effective_category,
+            auto_create=True,
+        )
         final_topic_id = auto_topic.id if auto_topic else None
 
     resolved_title = title.strip() or str(generated_analysis.get("title", "")).strip() or unique_name
@@ -155,20 +185,21 @@ def upload_knowledge_image(
         final_score = knowledge_score
 
     relative_path = f"data/inbox/images/{unique_name}"
-    capture = Capture(
-        source_type="image",
-        file_path=relative_path,
-        original_filename=unique_name,
-        title=resolved_title,
-        summary=normalized_summary,
-        main_topic_id=final_topic_id,
-        knowledge_score=max(1, min(10, final_score)),
-        confidence=confidence,
-        status="pending_review",
+    capture = db.create_capture(
+        {
+            "source_type": "image",
+            "file_path": relative_path,
+            "original_filename": unique_name,
+            "created_at": datetime.utcnow(),
+            "processed_at": datetime.utcnow(),
+            "title": resolved_title,
+            "summary": normalized_summary,
+            "main_topic_id": final_topic_id,
+            "knowledge_score": max(1, min(10, final_score)),
+            "confidence": confidence,
+            "status": "pending_review",
+        }
     )
-    db.add(capture)
-    db.commit()
-    db.refresh(capture)
 
     return UploadKnowledgeResponse(
         id=capture.id,
@@ -176,4 +207,6 @@ def upload_knowledge_image(
         summary=capture.summary,
         main_topic_id=capture.main_topic_id,
         image_url=f"/inbox-images/{unique_name}",
+        category=effective_category or None,
+        tags=normalized_tags,
     )

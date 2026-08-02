@@ -48,6 +48,37 @@ KNOWLEDGE_RESPONSE_SCHEMA = {
 }
 
 
+def _fallback_structured_result(raw_text: str) -> dict[str, object]:
+    cleaned = " ".join(raw_text.strip().split())
+    words = [w.strip(".,:;!?()[]{}\"'").lower() for w in cleaned.split()]
+    words = [w for w in words if w]
+
+    unique_words: list[str] = []
+    for word in words:
+        if word not in unique_words:
+            unique_words.append(word)
+    tags = unique_words[:5]
+
+    lower_text = cleaned.lower()
+    if any(token in lower_text for token in ["etf", "stock", "market", "valuation", "earnings"]):
+        category = "Finance"
+    elif any(token in lower_text for token in ["ai", "model", "python", "code", "api", "tech"]):
+        category = "Tech"
+    else:
+        category = "General"
+
+    title_words = cleaned.split()[:8]
+    title = " ".join(title_words).strip() or "Knowledge Note"
+    summary = cleaned[:240].strip() or "No summary available."
+
+    return {
+        "title": title,
+        "summary": summary,
+        "tags": tags,
+        "category": category,
+    }
+
+
 def _normalize_structured_result(payload: dict[str, object]) -> dict[str, object]:
     tags_raw = payload.get("tags")
     tags = tags_raw if isinstance(tags_raw, list) else []
@@ -71,37 +102,47 @@ def processIncomingContent(rawText: str) -> dict[str, object]:
     if not isinstance(rawText, str) or not rawText.strip():
         raise ValueError("rawText is required and must be a non-empty string")
 
-    if not settings.gemini_api_key:
-        raise RuntimeError("GEMINI_API_KEY is missing")
+    if not settings.gemini_api_key or genai is None or types is None:
+        return _normalize_structured_result(_fallback_structured_result(rawText))
 
-    if genai is None or types is None:
-        raise RuntimeError("google-genai package is not installed")
+    try:
+        client = genai.Client(api_key=settings.gemini_api_key)
+        response = client.models.generate_content(
+            model=settings.gemini_model,
+            contents=rawText.strip(),
+            config=types.GenerateContentConfig(
+                system_instruction=SYSTEM_INSTRUCTION,
+                response_mime_type="application/json",
+                response_schema=KNOWLEDGE_RESPONSE_SCHEMA,
+            ),
+        )
 
-    client = genai.Client(api_key=settings.gemini_api_key)
-    response = client.models.generate_content(
-        model=settings.gemini_model,
-        contents=rawText.strip(),
-        config=types.GenerateContentConfig(
-            system_instruction=SYSTEM_INSTRUCTION,
-            response_mime_type="application/json",
-            response_schema=KNOWLEDGE_RESPONSE_SCHEMA,
-        ),
-    )
+        parsed: dict[str, object] | None = None
+        if isinstance(response.parsed, dict):
+            parsed = response.parsed
+        elif isinstance(response.text, str) and response.text.strip():
+            parsed = json.loads(response.text)
 
-    parsed: dict[str, object] | None = None
-    if isinstance(response.parsed, dict):
-        parsed = response.parsed
-    elif isinstance(response.text, str) and response.text.strip():
-        parsed = json.loads(response.text)
+        if not isinstance(parsed, dict):
+            raise RuntimeError("AI response is empty or not a valid JSON object")
 
-    if not isinstance(parsed, dict):
-        raise RuntimeError("AI response is empty or not a valid JSON object")
-
-    return _normalize_structured_result(parsed)
+        return _normalize_structured_result(parsed)
+    except Exception:
+        return _normalize_structured_result(_fallback_structured_result(rawText))
 
 
 def process_incoming_content(raw_text: str) -> dict[str, object]:
     return processIncomingContent(raw_text)
+
+
+def normalize_tags_input(input_value: object) -> list[str]:
+    if isinstance(input_value, list):
+        return [str(tag).strip() for tag in input_value if isinstance(tag, str) and str(tag).strip()]
+
+    if isinstance(input_value, str):
+        return [tag.strip() for tag in input_value.split(",") if tag.strip()]
+
+    return []
 
 
 def _score_for_category(category: str) -> int:
@@ -146,7 +187,7 @@ def analyze_text_for_capture(raw_text: str, file_label: str = "content") -> dict
 
 IMAGE_RESPONSE_SCHEMA = {
     "type": "object",
-    "required": ["title", "summary", "tags", "category", "confidence"],
+    "required": ["title", "summary", "tags", "category", "confidence", "detected_text"],
     "properties": {
         "title": {
             "type": "string",
@@ -171,6 +212,10 @@ IMAGE_RESPONSE_SCHEMA = {
             "enum": ["low", "medium", "high"],
             "description": "How confident you are in the classification.",
         },
+        "detected_text": {
+            "type": "string",
+            "description": "Short OCR-style extraction of the key visible text from the image (headlines, labels, tickers, axis terms).",
+        },
     },
 }
 
@@ -191,6 +236,7 @@ def _normalize_image_result(payload: dict[str, object], file_path: Path) -> dict
     tags_text = ", ".join(clean_tags) if clean_tags else "none"
     title = str(payload.get("title", "")).strip() or file_path.stem.replace("_", " ").title()
     summary = str(payload.get("summary", "")).strip() or f"Image analysis for {file_path.name}."
+    detected_text = str(payload.get("detected_text", "")).strip()
 
     return {
         "title": title,
@@ -199,6 +245,7 @@ def _normalize_image_result(payload: dict[str, object], file_path: Path) -> dict
         "confidence": confidence,
         "category": category,
         "tags": clean_tags,
+        "detected_text": detected_text,
         "reason_for_score": f"Visual analysis category='{category}', confidence='{confidence}', tags={tags_text}.",
         "open_questions": f"What follow-up action should be taken for this {category} image?",
         "what_to_learn": f"Review the visual signals in {category} context and validate with source data.",
@@ -220,12 +267,12 @@ def analyze_image_for_capture(file_path: Path) -> dict[str, str | int]:
         response = client.models.generate_content(
             model=settings.gemini_model,
             contents=[
-                "Analyze this image and classify it for knowledge management. If it appears to be a stock/ETF/market chart or financial dashboard, set category to Finance and include finance tags.",
+                "Analyze this image and classify it for knowledge management. Read and extract the most important visible text from the image (OCR-style), then use that extracted text for category and tags. If it appears to be a stock/ETF/market chart or financial dashboard, set category to Finance and include finance tags.",
                 types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
             ],
             config=types.GenerateContentConfig(
                 system_instruction=(
-                    "You are an expert knowledge management assistant. Use only visible evidence from the image. "
+                    "You are an expert knowledge management assistant. Use only visible evidence from the image, including visible text. "
                     "Return structured JSON and avoid hallucinations."
                 ),
                 response_mime_type="application/json",
@@ -245,9 +292,21 @@ def analyze_image_for_capture(file_path: Path) -> dict[str, str | int]:
         return _normalize_image_result(parsed, file_path)
     except Exception as exc:
         fallback = analyze_with_mock(file_path, "image")
+        error_name = type(exc).__name__
+        error_text = str(exc)
+        is_quota_issue = "RESOURCE_EXHAUSTED" in error_text or "429" in error_text or "quota" in error_text.lower()
+
+        if is_quota_issue:
+            fallback["confidence"] = "low"
+            fallback["category"] = "General"
+            fallback["tags"] = ["needs_retry", "quota_limited"]
+            fallback["detected_text"] = ""
+            fallback["open_questions"] = "Gemini quota exceeded. Retry analysis shortly to extract text from image."
+            fallback["what_to_learn"] = "Re-run image analysis after quota reset to classify by visible text and context."
+
         fallback["reason_for_score"] = (
             "Gemini vision analysis failed and fallback was used. "
-            + f"Error: {type(exc).__name__}. "
+            + f"Error: {error_name}. "
             + str(fallback.get("reason_for_score", ""))
         )
         return fallback
@@ -277,6 +336,7 @@ def analyze_with_mock(file_path: Path, file_type: str) -> dict[str, str | int]:
         "confidence": confidence,
         "category": category,
         "tags": tags,
+        "detected_text": "",
         "reason_for_score": "Derived from file type and likely reuse value in your knowledge workflow.",
         "open_questions": "What should be verified manually before approval?",
         "what_to_learn": "Review the core claim and map it to existing topic notes.",
