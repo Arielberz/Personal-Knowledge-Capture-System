@@ -5,7 +5,5 @@ __pycache__/
 .venv/
 .env
 *.db
-*.sqlite
-*.sqlite3
 /data/inbox/images/*
 !/data/inbox/images/.gitkeep

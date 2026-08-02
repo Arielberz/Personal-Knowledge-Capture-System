@@ -1,6 +1,24 @@
 const { GoogleGenAI, Type } = require("@google/genai");
 const fs = require("fs");
+const mongoose = require("mongoose");
 const Knowledge = require("../../models/Knowledge");
+
+const inMemoryKnowledgeStore = [];
+
+async function createKnowledgeDocument(payload) {
+  if (mongoose.connection.readyState === 1) {
+    return Knowledge.create(payload);
+  }
+
+  const fallbackDoc = {
+    _id: `mem_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+    ...payload,
+    createdAt: new Date(),
+    __fallback: true,
+  };
+  inMemoryKnowledgeStore.push(fallbackDoc);
+  return fallbackDoc;
+}
 
 const KNOWLEDGE_SCHEMA = {
   type: Type.OBJECT,
@@ -85,7 +103,7 @@ async function processIncomingContent(req, res, next) {
     const { rawText } = req.body ?? {};
     const generated = await generateStructuredContent(rawText);
 
-    const createdDocument = await Knowledge.create({
+    const createdDocument = await createKnowledgeDocument({
       rawContent: rawText.trim(),
       title: generated.title,
       summary: generated.summary,
@@ -173,7 +191,7 @@ async function uploadKnowledgeImage(req, res, next) {
     const imageUrl = `/uploads/${req.file.filename}`;
     const normalizedTags = normalizeTags(tags);
 
-    const createdDocument = await Knowledge.create({
+    const createdDocument = await createKnowledgeDocument({
       // Keep compatibility with existing schema that requires rawContent.
       rawContent:
         [generated.title, generated.summary]

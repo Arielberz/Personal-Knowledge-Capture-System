@@ -1,11 +1,11 @@
 # Knowledge Capture Dashboard
 
-Local web app for personal knowledge capture with FastAPI, SQLite, and a browser dashboard.
+Local web app for personal knowledge capture with FastAPI, MongoDB, and a browser dashboard.
 
 ## Features
 
 - Backend API with FastAPI.
-- SQLite database with SQLAlchemy.
+- MongoDB-backed data layer for captures, topics, review queue, and agent state.
 - Frontend dashboard with Jinja2 templates.
 - Views for captures, topics, open questions, and reminders.
 - Filtering captures by topic and knowledge score.
@@ -14,7 +14,6 @@ Local web app for personal knowledge capture with FastAPI, SQLite, and a browser
 ## Project Structure
 
 - `app/` - backend code, routes, templates, static files
-- `database/` - SQLite database file location
 - `data/inbox/images/` - place source images here
 
 ## Quick Start (macOS / Linux / Windows PowerShell)
@@ -67,5 +66,5 @@ uvicorn app.main:app --reload
 
 ## Notes
 
-- The app seeds initial demo data if the database is empty.
+- The app seeds initial demo data if MongoDB is empty.
 - Add your own image files under `data/inbox/images/` and then create capture entries from backend scripts or API extensions.

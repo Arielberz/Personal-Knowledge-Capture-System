@@ -59,16 +59,20 @@
       <div class="capture-body">
         <h3>{{ capture.title }}</h3>
         {% if capture.source_type == "image" %}
+        {% if capture.image_exists %}
         <p>
-          <a href="/inbox-images/{{ capture.original_filename }}" target="_blank" rel="noopener noreferrer">פתח תמונה</a>
+          <a href="/inbox-images/{{ capture.image_public_name }}" target="_blank" rel="noopener noreferrer">פתח תמונה</a>
         </p>
         <p>
           <img
-            src="/inbox-images/{{ capture.original_filename }}"
+            src="/inbox-images/{{ capture.image_public_name }}"
             alt="{{ capture.title }}"
             style="max-width: 260px; width: 100%; border-radius: 12px; border: 1px solid #d8d8d8"
           />
         </p>
+        {% else %}
+        <p class="muted">קובץ התמונה לא נמצא בתיקיית inbox-images.</p>
+        {% endif %}
         {% endif %}
         <p>{{ capture.summary }}</p>
         <div class="capture-meta">
